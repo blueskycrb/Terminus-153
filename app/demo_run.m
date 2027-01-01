@@ -205,22 +205,32 @@ static BOOL RootSafeKernelAddress(uint64_t value) {
 
 // Walks the current task's IPC entry table and prints every live port with
 // its kernel object and first qword (vtable). Finds ports that Metal opened
-// earlier without calling IOServiceOpen again.
+// earlier without calling IOServiceOpen again. Reads entries directly so a
+// zeroed entry is not confused with an unreadable page: eight consecutive
+// unreadable entries mean the table ended.
 static void RootIpcPorts(uint64_t maxIndex, void (^emit)(NSString*)) {
     const RCDemoLayout* layout = RCDemoCurrentLayout();
     if (!layout) { emit(@"ports: layout not ready"); return; }
     uint64_t table = 0;
     if (!RCDemoResolveIPCTable(layout->self_task, &table)) { emit(@"ports: ipc table unresolved"); return; }
     emit([NSString stringWithFormat:@"ports table=%#llx max=%#llx", table, maxIndex]);
-    uint64_t shown = 0, skipped = 0;
+    uint64_t shown = 0, skipped = 0, unreadable = 0;
     for (uint64_t i = 0; i < maxIndex; ++i) {
-        uint64_t port = 0, object = 0;
-        if (!RCDemoReadPointer(table + i * RCIPCEntrySize, &port)) continue;
-        if (!RootSafeKernelAddress(port)) { ++skipped; continue; }
-        if (!RCDemoReadPointer(port + RCIPCPortKobjectOffset, &object)) continue;
-        if (!RootSafeKernelAddress(object)) { ++skipped; continue; }
+        uint64_t raw = 0;
+        if (krw_kreadbuf(table + i * RCIPCEntrySize, &raw, sizeof(raw)) != KRWStatusOK) {
+            if (++unreadable >= 8) { emit([NSString stringWithFormat:@"ports: stopped at %#llx (%llu unreadable entries)", i, unreadable]); break; }
+            continue;
+        }
+        unreadable = 0;
+        if (raw == 0) continue;
+        uint64_t port = RCDemoPointerForAccess(raw);
+        if (!RCDemoKernelPointer(port) || !RootSafeKernelAddress(port)) { ++skipped; continue; }
+        uint64_t rawObject = 0;
+        if (krw_kreadbuf(port + RCIPCPortKobjectOffset, &rawObject, sizeof(rawObject)) != KRWStatusOK) { ++skipped; continue; }
+        uint64_t object = RCDemoPointerForAccess(rawObject);
+        if (!RCDemoKernelPointer(object) || !RootSafeKernelAddress(object)) { ++skipped; continue; }
         uint64_t vt = 0;
-        if (krw_kreadbuf(object, &vt, sizeof(vt)) != KRWStatusOK) continue;
+        if (krw_kreadbuf(object, &vt, sizeof(vt)) != KRWStatusOK) { ++skipped; continue; }
         emit([NSString stringWithFormat:@"ipc[%#llx] port=%#llx kobj=%#llx vt=%#llx", i, port, object, vt]);
         if (++shown >= 200) { emit(@"ports: output capped at 200"); break; }
     }
