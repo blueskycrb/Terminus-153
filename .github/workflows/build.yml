@@ -1,0 +1,64 @@
+name: Build IPAs
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipas-main
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build Terminus
+        run: >-
+          xcodebuild
+          -project Terminus.xcodeproj
+          -scheme Terminus
+          -configuration Release
+          -sdk iphoneos
+          -destination 'generic/platform=iOS'
+          -derivedDataPath "$RUNNER_TEMP/Terminus"
+          CODE_SIGNING_ALLOWED=NO
+          clean build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+
+          mkdir -p "$RUNNER_TEMP/TerminusIPA/Payload"
+          cp -R "$RUNNER_TEMP/Terminus/Build/Products/Release-iphoneos/Terminus.app" \
+            "$RUNNER_TEMP/TerminusIPA/Payload/"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/TerminusIPA/Payload" artifacts/Terminus.ipa
+
+      - name: Upload Terminus IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Terminus-unsigned
+          path: artifacts/Terminus.ipa
+          if-no-files-found: error
+
+      - name: Publish unsigned IPA release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_tag=root-latest
+          if ! gh release view "$release_tag" >/dev/null 2>&1; then
+            gh release create "$release_tag" \
+              --target "$GITHUB_SHA" --title "Terminus-153 root build" \
+              --notes "Unsigned IPA with iPhone15,3/24A446 profile and ROOT (data-only cred patch) action." --latest
+          fi
+          gh release upload "$release_tag" artifacts/Terminus.ipa --clobber
