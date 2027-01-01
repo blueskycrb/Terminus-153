@@ -87,6 +87,10 @@ void DemoRun(BOOL remoteCall, void (^completion)(BOOL)) {
 //   iosvc                  list IORegistry service names (first 160)
 //   layout                 print the resolved layout (self task, va bits)
 //   ports <max<=0x4000>    walk the task IPC table, print live ports + kobjects
+//   agxports <max<=0x4000> only ports whose kobject vtable lies in the AGXG15P
+//                          __DATA_CONST.__const range (GPU user client)
+//   vtports <max<=0x4000>  only ports whose first qword looks like a kernel
+//                          pointer (low 32 bits >= 0x40000000), AGX flagged
 //   sleep <ms>             wait (ms <= 10000)
 //
 // Address tokens: 0x... absolute, @0x... adds the kernel slide, $name is a
@@ -237,6 +241,60 @@ static void RootIpcPorts(uint64_t maxIndex, void (^emit)(NSString*)) {
     emit([NSString stringWithFormat:@"ports: %llu live, %llu skipped", shown, skipped]);
 }
 
+// Filtered IPC table walk. The plain `ports` command stops printing after
+// 200 rows, and after Metal initialises the table holds far more live ports
+// than that, so the GPU user client gets cut off. This walk always covers the
+// whole table and only prints interesting kobjects:
+//   mode 1 (agxports): vtable low 32 bits inside the AGXG15P kext
+//     __DATA_CONST.__const runtime range -> vtable candidates of that kext.
+//   mode 2 (vtports): any kobject whose first qword has low 32 bits
+//     >= 0x40000000 (kernel pointers and PAC-signed pointers; low magic
+//     values such as 0x220000a5 / 0x400000205 are skipped). AGX hits are
+//     flagged with " AGX".
+static void RootIpcScanFiltered(uint64_t maxIndex, int mode, void (^emit)(NSString*)) {
+    const RCDemoLayout* layout = RCDemoCurrentLayout();
+    if (!layout) { emit(@"scan: layout not ready"); return; }
+    uint64_t table = 0;
+    if (!RCDemoResolveIPCTable(layout->self_task, &table)) { emit(@"scan: ipc table unresolved"); return; }
+    KRWInfo info = krw_info();
+    uint64_t agxLo = (0xfffffff007c86980ULL + info.kernelSlide) & 0xffffffffULL;
+    uint64_t agxHi = (0xfffffff007c92f70ULL + info.kernelSlide) & 0xffffffffULL;
+    emit([NSString stringWithFormat:@"scan table=%#llx max=%#llx mode=%d agxLo=%#llx agxHi=%#llx",
+          table, maxIndex, mode, agxLo, agxHi]);
+    uint64_t live = 0, skipped = 0, hits = 0, agxHits = 0, unreadable = 0;
+    const uint64_t cap = (mode == 1) ? 40 : 120;
+    for (uint64_t i = 0; i < maxIndex; ++i) {
+        uint64_t raw = 0;
+        if (krw_kreadbuf(table + i * RCIPCEntrySize, &raw, sizeof(raw)) != KRWStatusOK) {
+            if (++unreadable >= 8) { emit([NSString stringWithFormat:@"scan: stopped at %#llx (%llu unreadable entries)", i, unreadable]); break; }
+            continue;
+        }
+        unreadable = 0;
+        if (raw == 0) continue;
+        uint64_t port = RCDemoPointerForAccess(raw);
+        if (!RCDemoKernelPointer(port) || !RootSafeKernelAddress(port)) { ++skipped; continue; }
+        uint64_t rawObject = 0;
+        if (krw_kreadbuf(port + RCIPCPortKobjectOffset, &rawObject, sizeof(rawObject)) != KRWStatusOK) { ++skipped; continue; }
+        uint64_t object = RCDemoPointerForAccess(rawObject);
+        if (!RCDemoKernelPointer(object) || !RootSafeKernelAddress(object)) { ++skipped; continue; }
+        uint64_t vt = 0;
+        if (krw_kreadbuf(object, &vt, sizeof(vt)) != KRWStatusOK) { ++skipped; continue; }
+        ++live;
+        uint32_t lo = (uint32_t)(vt & 0xffffffffULL);
+        BOOL isAgx = (vt != 0 && lo >= agxLo && lo < agxHi);
+        if (isAgx) ++agxHits;
+        BOOL match = (mode == 1) ? isAgx : (vt != 0 && lo >= 0x40000000ULL);
+        if (!match) continue;
+        ++hits;
+        if (hits <= cap) {
+            emit([NSString stringWithFormat:@"%@[%#llx] port=%#llx kobj=%#llx vt=%#llx%@",
+                  mode == 1 ? @"agxp" : @"vtp", i, port, object, vt, isAgx ? @" AGX" : @""]);
+        }
+    }
+    emit([NSString stringWithFormat:@"scan: %llu live, %llu skipped, %llu hits, %llu agx, capped=%s",
+          live, skipped, hits, agxHits, hits > cap ? "yes" : "no"]);
+}
+
 // Address tokens: 0x... is absolute; @0x... adds the kernel slide;
 // $name is a value previously stored with `set`.
 static BOOL RootParseU64(NSString* token, uint64_t slide, uint64_t* out) {
@@ -348,6 +406,10 @@ static void RootExecLine(NSString* rawLine, uint64_t slide, void (^emit)(NSStrin
         uint64_t maxIndex = 0;
         if (!RootParseU64(toks[1], 0, &maxIndex) || maxIndex == 0 || maxIndex > 0x4000) { emit(@"usage: ports <max<=0x4000>"); return; }
         RootIpcPorts(maxIndex, emit);
+    } else if (([cmd isEqualToString:@"agxports"] || [cmd isEqualToString:@"vtports"]) && toks.count >= 2) {
+        uint64_t maxIndex = 0;
+        if (!RootParseU64(toks[1], 0, &maxIndex) || maxIndex == 0 || maxIndex > 0x4000) { emit(@"usage: agxports|vtports <max<=0x4000>"); return; }
+        RootIpcScanFiltered(maxIndex, [cmd isEqualToString:@"agxports"] ? 1 : 2, emit);
     } else if ([cmd isEqualToString:@"sleep"] && toks.count >= 2) {
         uint64_t ms = 0;
         if (!RootParseU64(toks[1], 0, &ms) || ms > 10000) { emit(@"usage: sleep <ms<=10000>"); return; }
