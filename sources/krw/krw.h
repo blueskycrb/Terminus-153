@@ -42,6 +42,11 @@ FOUNDATION_EXPORT int krw_kreadbuf(uint64_t kaddr, void* output, size_t size);
 /// Stores one aligned 64-bit word and verifies it by readback.
 FOUNDATION_EXPORT int krw_kwrite64(uint64_t kaddr, uint64_t value);
 
+/// Zeroes one aligned 64-bit word through the ANE hardware write primitive.
+/// The write is issued by the ANE DMA path rather than an EL1 store, so it
+/// does not take a stage-1 permission fault on read-only zone pages.
+FOUNDATION_EXPORT int krw_kzero64_ane(uint64_t kaddr);
+
 FOUNDATION_EXPORT KRWInfo krw_info(void);
 FOUNDATION_EXPORT NSString* krw_last_error(void);
 

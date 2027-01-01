@@ -6,8 +6,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Both modes restore their temporary kernel state before reporting success.
 void DemoRun(BOOL remoteCall, void (^completion)(BOOL passed));
 
-/// Data-only credential patch: zeros this process's ucred uid/gid fields
-/// (uid, ruid, svuid, rgid, svgid) without touching kernel text or page tables.
-void RootRun(void (^completion)(BOOL passed));
+/// Data-only credential patch. Logs every step through `log` and zeros this
+/// process's ucred uid/gid fields through the ANE hardware write primitive.
+void RootRun(void (^log)(NSString* line), void (^completion)(BOOL passed));
 
 NS_ASSUME_NONNULL_END

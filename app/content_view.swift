@@ -15,6 +15,7 @@ enum RunMode {
 struct ContentView: View {
     @State private var running = false
     @State private var status = "READY"
+    @State private var logs: [String] = []
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -25,6 +26,16 @@ struct ContentView: View {
                 runButton("KRW POC") { run(mode: .krw) }
                 runButton("REMOTECALL") { run(mode: .remoteCall) }
                 runButton("ROOT") { run(mode: .root) }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(logs.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 10, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
             }
             .foregroundStyle(Color.white)
             .padding(24)
@@ -76,9 +87,15 @@ struct ContentView: View {
             }
         }
         if mode == .root {
-            RootRun(finish)
+            RootRun({ line in
+                DispatchQueue.main.async { appendLog(line) }
+            }, finish)
         } else {
             DemoRun(mode == .remoteCall, finish)
         }
+    }
+    private func appendLog(_ line: String) {
+        logs.append(line)
+        if logs.count > 60 { logs.removeFirst(logs.count - 60) }
     }
 }
