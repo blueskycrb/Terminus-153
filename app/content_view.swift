@@ -29,12 +29,12 @@ struct ContentView: View {
     note === metal device / buffer / queue ===
     ma 1 65536
     mq
-    note === agx vtable ports ===
-    agxports 0x800
-    note === gpu services ===
-    iosvc
-    note === try open gpu services ===
+    note === open AGX user client type 1 ===
     agx
+    note === agx vtable ports after open ===
+    agxports 0x800
+    note === pointer-vtable ports after open ===
+    vtports 0x800
     """
 
     var body: some View {

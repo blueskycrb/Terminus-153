@@ -136,7 +136,7 @@ static BOOL RCResolveTask(const RCDemoLayout* layout, uint64_t proc, uint64_t* t
     return YES;
 }
 
-static BOOL RCResolvePortKobject(const RCDemoLayout* layout, uint64_t task, mach_port_t name, uint64_t* object) {
+static BOOL RCResolvePortKobject(const RCDemoLayout* layout, uint64_t task, mach_port_t name, uint64_t* object, uint64_t* portOut) {
     uint64_t space = 0;
     uint64_t rawTable = 0;
     uint64_t port = 0;
@@ -148,12 +148,13 @@ static BOOL RCResolvePortKobject(const RCDemoLayout* layout, uint64_t task, mach
     if (!RCKernelPointer(table, layout->kernel_va_bits) || !RCReadPointer(entry + RCIPCEntryObjectOffset, layout->kernel_va_bits, &port) ||
         !RCReadPointer(port + RCIPCPortKobjectOffset, layout->kernel_va_bits, object))
         return NO;
+    if (portOut) *portOut = port;
     return YES;
 }
 
 static BOOL RCResolveIPC(RCDemoLayout* layout) {
     uint64_t object = 0;
-    return RCResolvePortKobject(layout, layout->self_task, mach_task_self(), &object) && object == layout->self_task;
+    return RCResolvePortKobject(layout, layout->self_task, mach_task_self(), &object, NULL) && object == layout->self_task;
 }
 
 static BOOL RCDyldSharedCacheSlide(uint32_t* slide) {
@@ -229,7 +230,11 @@ BOOL RCDemoResolveTaskForProc(uint64_t proc, uint64_t* task, uint64_t* thread, u
 }
 
 BOOL RCDemoResolvePortKobject(uint64_t task, mach_port_t port, uint64_t* object) {
-    return gLayoutReady && MACH_PORT_VALID(port) && RCResolvePortKobject(&gLayout, task, port, object);
+    return gLayoutReady && MACH_PORT_VALID(port) && RCResolvePortKobject(&gLayout, task, port, object, NULL);
+}
+
+BOOL RCDemoResolvePortObject(uint64_t task, mach_port_t port, uint64_t* portOut, uint64_t* object) {
+    return gLayoutReady && MACH_PORT_VALID(port) && RCResolvePortKobject(&gLayout, task, port, object, portOut);
 }
 
 BOOL RCDemoResolveIPCTable(uint64_t task, uint64_t* table) {

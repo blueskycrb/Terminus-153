@@ -75,7 +75,7 @@ void DemoRun(BOOL remoteCall, void (^completion)(BOOL)) {
 //   note <text>            echo text
 //   slide                  print slide and kernel base
 //   set <name> <addr> [off]  read qword at addr+off into variable $name
-//   q <addr>               read one 64-bit word
+//   q <addr> [n<=64]       print n 64-bit words as hex values (default 1)
 //   r <addr> <len>         hex dump (len <= 0x800)
 //   s <addr> <len>         ascii dump (len <= 0x80)
 //   hop <addr> <n>         for n qwords: if value looks like 0xfffffff...,
@@ -86,8 +86,9 @@ void DemoRun(BOOL remoteCall, void (^completion)(BOOL)) {
 //                          GPU user client to open if allocation did not)
 //   mf                     Metal: release every kept buffer
 //   agx [service]          try IOServiceOpen type 0..4 on GPU services; on
-//                          success resolve the kernel object via the task IPC
-//                          table, dump 0x400 -> $agxobj
+//                          success resolve ipc_port + kernel object via the
+//                          task IPC table, print both addresses and qword
+//                          dumps (port 0x100, object 0x140) -> $agxport $agxobj
 //   iosvc                  list IORegistry service names matching gpu/agx/accel
 //   layout                 print the resolved layout (self task, va bits)
 //   ports <max<=0x4000>    walk the task IPC table, print live ports + kobjects
@@ -142,6 +143,19 @@ static void RootEmitAscii(void (^emit)(NSString*), NSString* tag, uint64_t addre
     emit(line);
 }
 
+// Prints qwords as unsigned 64-bit values (little-endian), one per line, so
+// kernel pointers with PAC bits are easy to read back without byte-swapping.
+static void RootQwordDump(void (^emit)(NSString*), NSString* tag, uint64_t address, size_t qwords) {
+    for (size_t i = 0; i < qwords; ++i) {
+        uint64_t value = 0;
+        if (krw_kreadbuf(address + i * 8, &value, sizeof(value)) != KRWStatusOK) {
+            emit([NSString stringWithFormat:@"%@+%#05zx unreadable at %#llx", tag, i * 8, address + i * 8]);
+            return;
+        }
+        emit([NSString stringWithFormat:@"%@+%#05zx: %#018llx", tag, i * 8, value]);
+    }
+}
+
 static void RootPeekPointers(void (^emit)(NSString*), NSString* tag, uint64_t address, size_t qwords) {
     for (size_t i = 0; i < qwords; ++i) {
         uint64_t value = RootReadK64(address + i * 8);
@@ -180,15 +194,28 @@ static void RootAgxProbe(NSArray<NSString*>* toks, void (^emit)(NSString*)) {
     if (!gRootAgxConnection) { emit(@"agx: no connection"); return; }
     const RCDemoLayout* layout = RCDemoCurrentLayout();
     if (!layout) { emit(@"agx: layout not ready"); return; }
-    uint64_t object = 0;
-    if (!RCDemoResolvePortKobject(layout->self_task, gRootAgxConnection, &object)) {
+    uint64_t port = 0, object = 0;
+    if (!RCDemoResolvePortObject(layout->self_task, gRootAgxConnection, &port, &object)) {
         emit(@"agx: port kobject resolve failed");
         return;
     }
     if (!gRootVars) gRootVars = [NSMutableDictionary dictionary];
     gRootVars[@"agxobj"] = @(object);
-    emit([NSString stringWithFormat:@"agx object=%#llx (var $agxobj)", object]);
-    RootEmitHex(emit, @"agxobj", object, 0x400);
+    gRootVars[@"agxport"] = @(port);
+    uint64_t vtRaw = 0;
+    if (krw_kreadbuf(object, &vtRaw, sizeof(vtRaw)) != KRWStatusOK) vtRaw = 0;
+    uint64_t vtCanon = RCDemoPointerForAccess(vtRaw);
+    KRWInfo info = krw_info();
+    uint32_t agxLo = (uint32_t)((0xfffffff007c86980ULL + info.kernelSlide) & 0xffffffffULL);
+    uint32_t agxHi = (uint32_t)((0xfffffff007c92f70ULL + info.kernelSlide) & 0xffffffffULL);
+    uint32_t vtLo = (uint32_t)(vtCanon & 0xffffffffULL);
+    BOOL inAgx = (vtCanon != 0 && vtLo >= agxLo && vtLo < agxHi);
+    emit([NSString stringWithFormat:@"agx conn=%#x port=%#llx object=%#llx (vars $agxport $agxobj)", (unsigned)gRootAgxConnection, port, object]);
+    emit([NSString stringWithFormat:@"agx vtable raw=%#llx canon=%#llx agxRange=%s", vtRaw, vtCanon, inAgx ? "YES" : "NO"]);
+    emit(@"=== agxport (ipc_port) ===");
+    RootQwordDump(emit, @"agxport", port, 0x20);
+    emit(@"=== agxobj (ipc_port kobject) ===");
+    RootQwordDump(emit, @"agxobj", object, 0x28);
 }
 
 static void RootListServices(void (^emit)(NSString*)) {
@@ -348,14 +375,18 @@ static void RootExecLine(NSString* rawLine, uint64_t slide, void (^emit)(NSStrin
         KRWInfo info = krw_info();
         emit([NSString stringWithFormat:@"slide=%#llx kernelBase=%#llx", info.kernelSlide, info.kernelBase]);
     } else if ([cmd isEqualToString:@"q"] && toks.count >= 2) {
-        uint64_t addr = 0;
+        uint64_t addr = 0, count = 1;
         if (!RootParseU64(toks[1], slide, &addr)) { emit([NSString stringWithFormat:@"bad address: %@", toks[1]]); return; }
-        uint64_t value = 0;
-        if (krw_kreadbuf(addr, &value, sizeof(value)) != KRWStatusOK) {
-            emit([NSString stringWithFormat:@"q %#llx unreadable", addr]);
-            return;
+        if (toks.count >= 3 && !RootParseU64(toks[2], 0, &count)) { emit([NSString stringWithFormat:@"bad count: %@", toks[2]]); return; }
+        if (count == 0 || count > 64) { emit(@"usage: q <addr> [count<=64]"); return; }
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t value = 0;
+            if (krw_kreadbuf(addr + i * 8, &value, sizeof(value)) != KRWStatusOK) {
+                emit([NSString stringWithFormat:@"q[%llu] %#llx unreadable", i, addr + i * 8]);
+                break;
+            }
+            emit([NSString stringWithFormat:@"q[%llu] %#llx = %#018llx", i, addr + i * 8, value]);
         }
-        emit([NSString stringWithFormat:@"q %#llx = %#llx", addr, value]);
     } else if ([cmd isEqualToString:@"r"] && toks.count >= 3) {
         uint64_t addr = 0, len = 0;
         if (!RootParseU64(toks[1], slide, &addr) || !RootParseU64(toks[2], 0, &len) || len == 0 || len > 0x800) {
