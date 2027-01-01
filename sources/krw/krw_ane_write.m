@@ -142,7 +142,6 @@ static BOOL completed_load_with_shape(KRWModelLoadResult* result, uint32_t input
     }
     KRWModelLoadResult* result = [_transport loadModelData:model operation:@"zero"];
     if (!result) return [self fail:_transport.errorMessage ?: @"zero64 transport failure"];
-    [self emit:[NSString stringWithFormat:@"zero load: loaded=%d handle=%#llx in=%u out=%u err=%ld", result.loaded, result.programHandle, result.numInputs, result.numOutputs, result.loadError ? (long)result.loadError.code : 0L]];
     // Completed native graphs must match their confirmed input/output shape.
     const BOOL cleanCompletion = !result.loadError;
     const BOOL h12Completed = _target.aneSubtype == 3 && _target.zeroMapLayout.pairCount == 1 && cleanCompletion && completed_load_with_shape(result, 8, 1);
@@ -178,7 +177,6 @@ static BOOL completed_load_with_shape(KRWModelLoadResult* result, uint32_t input
     }
     KRWModelLoadResult* result = [_transport loadModelData:model operation:@"max"];
     if (!result) return [self fail:_transport.errorMessage ?: @"write64_max transport failure"];
-    [self emit:[NSString stringWithFormat:@"max load: loaded=%d handle=%#llx in=%u out=%u err=%ld", result.loaded, result.programHandle, result.numInputs, result.numOutputs, result.loadError ? (long)result.loadError.code : 0L]];
     const BOOL shapedCompletion = completed_load_with_shape(result, 7, 1);
     const BOOL redirectCompleted = _target.zeroMapLayout.pairCount == 2 && shapedCompletion;
     const BOOL s6Completed = _target.aneSubtype == 6 && _target.writeLowPlane == 93 && shapedCompletion;
