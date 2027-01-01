@@ -134,6 +134,9 @@ int krw_kzero64_ane(uint64_t kaddr) {
         if (![g_ctx zero64AtAddress:kaddr loadResult:NULL]) {
             return set_error(KRWStatusPrimitiveFailed, [NSString stringWithFormat:@"ane_zero64 %@ failed: %@", krw_hex(kaddr), g_ctx.errorMessage]);
         }
+        // Two-map plans need the measured 1.2 s store visibility window; the
+        // caller reads the target back immediately after this call returns.
+        [g_ctx waitForAneStoreVisibility];
         g_last_error = @"";
         return KRWStatusOK;
     }
@@ -146,8 +149,17 @@ int krw_kwrite64_ane(uint64_t kaddr, uint64_t value) {
         if (status != KRWStatusOK) return status;
         if (kaddr & 7) return set_error(KRWStatusInvalidArgument, @"ane_write64 address is not aligned");
         if (!g_ctx.primitiveActive) return set_error(KRWStatusNotReady, @"KRW is not initialized");
-        if (![g_ctx composedWrite64AtAddress:kaddr value:value zeroLoadResult:NULL maxLoadResult:NULL]) {
-            return set_error(KRWStatusPrimitiveFailed, [NSString stringWithFormat:@"ane_write64 %@ failed: %@", krw_hex(kaddr), g_ctx.errorMessage]);
+        // The max-store only raises bits: clear the word first, let the zero
+        // become visible, then raise it to the requested value.
+        if (![g_ctx zero64AtAddress:kaddr loadResult:NULL]) {
+            return set_error(KRWStatusPrimitiveFailed, [NSString stringWithFormat:@"ane_write64 %@ zero phase failed: %@", krw_hex(kaddr), g_ctx.errorMessage]);
+        }
+        [g_ctx waitForAneStoreVisibility];
+        if (value != 0) {
+            if (![g_ctx write64MaxAtAddress:kaddr value:value loadResult:NULL]) {
+                return set_error(KRWStatusPrimitiveFailed, [NSString stringWithFormat:@"ane_write64 %@ max phase failed: %@", krw_hex(kaddr), g_ctx.errorMessage]);
+            }
+            [g_ctx waitForAneStoreVisibility];
         }
         g_last_error = @"";
         return KRWStatusOK;

@@ -96,6 +96,9 @@ typedef struct {
 - (BOOL)bulkReadAtAddress:(uint64_t)address output:(void*)output size:(size_t)size;
 - (BOOL)write64MaxAtAddress:(uint64_t)address value:(uint64_t)value loadResult:(KRWModelLoadResult* _Nullable* _Nullable)loadResult;
 - (BOOL)zero64AtAddress:(uint64_t)address loadResult:(KRWModelLoadResult* _Nullable* _Nullable)loadResult;
+// Two-map plans (redirect geometry) only expose an ANE store to later loads
+// and to normal kernel reads after the measured 1.2 s visibility window.
+- (void)waitForAneStoreVisibility;
 - (BOOL)write64ExactAtAddress:(uint64_t)address value:(uint64_t)value;
 - (BOOL)composedWrite64AtAddress:(uint64_t)address
                            value:(uint64_t)value

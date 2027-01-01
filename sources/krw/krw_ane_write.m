@@ -67,6 +67,10 @@ static BOOL completed_load_with_shape(KRWModelLoadResult* result, uint32_t input
     return YES;
 }
 
+- (void)waitForAneStoreVisibility {
+    if (_target.zeroMapLayout.pairCount == 2) usleep(1200 * 1000);
+}
+
 - (BOOL)prepareZeroRedirectScratch {
     if (_target.zeroMapLayout.pairCount != 2 || _zeroRedirectScratchReady) return YES;
     const uint64_t base = self.scratchAddress;
@@ -99,6 +103,9 @@ static BOOL completed_load_with_shape(KRWModelLoadResult* result, uint32_t input
             return NO;
         }
     }
+    // The zero graph reads this fake procedure through ANE; its stores must be
+    // visible before the next model load consumes scratch.
+    [self waitForAneStoreVisibility];
     _zeroRedirectScratchReady = YES;
     return YES;
 }
