@@ -43,9 +43,13 @@ FOUNDATION_EXPORT int krw_kreadbuf(uint64_t kaddr, void* output, size_t size);
 FOUNDATION_EXPORT int krw_kwrite64(uint64_t kaddr, uint64_t value);
 
 /// Zeroes one aligned 64-bit word through the ANE hardware write primitive.
-/// The write is issued by the ANE DMA path rather than an EL1 store, so it
-/// does not take a stage-1 permission fault on read-only zone pages.
+/// The ANE model store path is not an EL1 store, so it is a candidate for
+/// read-only zone pages; whether SPTM hardware allows it is what ROOT probes.
 FOUNDATION_EXPORT int krw_kzero64_ane(uint64_t kaddr);
+
+/// Stores an arbitrary aligned 64-bit word through the ANE write primitive
+/// (zero64 followed by the max write template). No readback is performed here.
+FOUNDATION_EXPORT int krw_kwrite64_ane(uint64_t kaddr, uint64_t value);
 
 FOUNDATION_EXPORT KRWInfo krw_info(void);
 FOUNDATION_EXPORT NSString* krw_last_error(void);

