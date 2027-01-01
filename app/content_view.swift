@@ -16,6 +16,7 @@ struct ContentView: View {
     @State private var running = false
     @State private var status = "READY"
     @State private var logs: [String] = []
+    @State private var copied = false
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -26,6 +27,17 @@ struct ContentView: View {
                 runButton("KRW POC") { run(mode: .krw) }
                 runButton("REMOTECALL") { run(mode: .remoteCall) }
                 runButton("ROOT") { run(mode: .root) }
+                Button(copied ? "COPIED" : "COPY LOGS") {
+                    UIPasteboard.general.string = logs.joined(separator: "\n")
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                }
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Color.black)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .background(Color.white)
+                .opacity(copied ? 0.7 : 1)
+                .disabled(logs.isEmpty)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(logs.enumerated()), id: \.offset) { _, line in
@@ -96,6 +108,6 @@ struct ContentView: View {
     }
     private func appendLog(_ line: String) {
         logs.append(line)
-        if logs.count > 60 { logs.removeFirst(logs.count - 60) }
+        if logs.count > 200 { logs.removeFirst(logs.count - 200) }
     }
 }
