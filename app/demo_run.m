@@ -85,6 +85,8 @@ void DemoRun(BOOL remoteCall, void (^completion)(BOOL)) {
 //   agx [service]          open the GPU IOKit user client, resolve its kernel
 //                          object via the task IPC table, dump 0x400 -> $agxobj
 //   iosvc                  list IORegistry service names (first 160)
+//   layout                 print the resolved layout (self task, va bits)
+//   ports <max<=0x4000>    walk the task IPC table, print live ports + kobjects
 //   sleep <ms>             wait (ms <= 10000)
 //
 // Address tokens: 0x... absolute, @0x... adds the kernel slide, $name is a
@@ -192,6 +194,28 @@ static void RootListServices(void (^emit)(NSString*)) {
     IOObjectRelease(iterator);
 }
 
+// Walks the current task's IPC entry table and prints every live port with
+// its kernel object and first qword (vtable). Finds ports that Metal opened
+// earlier without calling IOServiceOpen again.
+static void RootIpcPorts(uint64_t maxIndex, void (^emit)(NSString*)) {
+    const RCDemoLayout* layout = RCDemoCurrentLayout();
+    if (!layout) { emit(@"ports: layout not ready"); return; }
+    uint64_t table = 0;
+    if (!RCDemoResolveIPCTable(layout->self_task, &table)) { emit(@"ports: ipc table unresolved"); return; }
+    emit([NSString stringWithFormat:@"ports table=%#llx max=%#llx", table, maxIndex]);
+    uint64_t shown = 0;
+    for (uint64_t i = 0; i < maxIndex; ++i) {
+        uint64_t port = 0, object = 0;
+        if (!RCDemoReadPointer(table + i * RCIPCEntrySize, &port)) continue;
+        if (!RCDemoReadPointer(port + RCIPCPortKobjectOffset, &object)) continue;
+        uint64_t vt = 0;
+        if (krw_kreadbuf(object, &vt, sizeof(vt)) != KRWStatusOK) continue;
+        emit([NSString stringWithFormat:@"ipc[%#llx] port=%#llx kobj=%#llx vt=%#llx", i, port, object, vt]);
+        if (++shown >= 200) { emit(@"ports: output capped at 200"); break; }
+    }
+    emit([NSString stringWithFormat:@"ports: %llu live", shown]);
+}
+
 // Address tokens: 0x... is absolute; @0x... adds the kernel slide;
 // $name is a value previously stored with `set`.
 static BOOL RootParseU64(NSString* token, uint64_t slide, uint64_t* out) {
@@ -295,6 +319,14 @@ static void RootExecLine(NSString* rawLine, uint64_t slide, void (^emit)(NSStrin
         RootAgxProbe(toks, emit);
     } else if ([cmd isEqualToString:@"iosvc"]) {
         RootListServices(emit);
+    } else if ([cmd isEqualToString:@"layout"]) {
+        const RCDemoLayout* layout = RCDemoCurrentLayout();
+        if (!layout) { emit(@"layout not ready"); return; }
+        emit([NSString stringWithFormat:@"layout task=%#llx va_bits=%u", layout->self_task, layout->kernel_va_bits]);
+    } else if ([cmd isEqualToString:@"ports"] && toks.count >= 2) {
+        uint64_t maxIndex = 0;
+        if (!RootParseU64(toks[1], 0, &maxIndex) || maxIndex == 0 || maxIndex > 0x4000) { emit(@"usage: ports <max<=0x4000>"); return; }
+        RootIpcPorts(maxIndex, emit);
     } else if ([cmd isEqualToString:@"sleep"] && toks.count >= 2) {
         uint64_t ms = 0;
         if (!RootParseU64(toks[1], 0, &ms) || ms > 10000) { emit(@"usage: sleep <ms<=10000>"); return; }

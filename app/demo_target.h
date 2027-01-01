@@ -61,6 +61,9 @@ FOUNDATION_EXPORT BOOL RCDemoResolveTaskForProc(uint64_t proc, uint64_t* task, u
 /// task owns the IPC table and each entry for the lifetime of its port.
 FOUNDATION_EXPORT BOOL RCDemoResolvePortKobject(uint64_t task, mach_port_t port, uint64_t* object);
 
+/// Resolves the current task's IPC entry table (SMR-encoded pointer decoded).
+FOUNDATION_EXPORT BOOL RCDemoResolveIPCTable(uint64_t task, uint64_t* table);
+
 /// Finds a live process ID through libproc without a kernel list walk.
 FOUNDATION_EXPORT pid_t RCDemoPIDForName(const char* name);
 

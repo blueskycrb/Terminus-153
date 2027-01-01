@@ -24,9 +24,10 @@ struct ContentView: View {
     static let defaultScript = """
     # KRW script console: edit or paste a script, then RUN SCRIPT.
     # 0x... absolute, @0x... adds slide, $name = value stored by set.
-    agx
-    note === pointers inside the AGX user client ===
-    hop $agxobj 0x40
+    note === layout ===
+    layout
+    note === ipc ports ===
+    ports 0x800
     """
 
     var body: some View {

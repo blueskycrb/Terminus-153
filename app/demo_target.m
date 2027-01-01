@@ -232,6 +232,18 @@ BOOL RCDemoResolvePortKobject(uint64_t task, mach_port_t port, uint64_t* object)
     return gLayoutReady && MACH_PORT_VALID(port) && RCResolvePortKobject(&gLayout, task, port, object);
 }
 
+BOOL RCDemoResolveIPCTable(uint64_t task, uint64_t* table) {
+    uint64_t space = 0;
+    uint64_t rawTable = 0;
+    if (!gLayoutReady || !table || !RCKernelPointer(task, gLayout.kernel_va_bits) || !RCReadPointer(task + RCTaskItkSpaceOffset, gLayout.kernel_va_bits, &space) ||
+        !RCRead(space + RCIPCSpaceTableOffset, &rawTable, sizeof(rawTable)))
+        return NO;
+    uint64_t resolved = RCDecodeSMRPointer(rawTable, gLayout.kernel_va_bits);
+    if (!RCKernelPointer(resolved, gLayout.kernel_va_bits)) return NO;
+    *table = resolved;
+    return YES;
+}
+
 static BOOL RCPIDNameMatches(pid_t pid, const char* name) {
     char processName[64] = {0};
     if (proc_name(pid, processName, sizeof(processName)) > 0 && strcmp(processName, name) == 0) {
