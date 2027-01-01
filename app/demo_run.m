@@ -73,6 +73,7 @@ void DemoRun(BOOL remoteCall, void (^completion)(BOOL)) {
 //
 //   note <text>            echo text
 //   slide                  print slide and kernel base
+//   set <name> <addr> [off]  read qword at addr+off into variable $name
 //   q <addr>               read one 64-bit word
 //   r <addr> <len>         hex dump (len <= 0x800)
 //   s <addr> <len>         ascii dump (len <= 0x80)
@@ -82,7 +83,8 @@ void DemoRun(BOOL remoteCall, void (^completion)(BOOL)) {
 //   mf                     Metal: release every kept buffer
 //   sleep <ms>             wait (ms <= 10000)
 //
-// Reads only. No kernel writes.
+// Address tokens: 0x... absolute, @0x... adds the kernel slide, $name is a
+// variable stored by `set`. Reads only. No kernel writes.
 
 static NSMutableArray* gRootMetalBuffers;
 static id<MTLDevice> gRootMetalDevice;
@@ -134,15 +136,26 @@ static void RootPeekPointers(void (^emit)(NSString*), NSString* tag, uint64_t ad
     }
 }
 
-static BOOL RootParseU64(NSString* token, uint64_t add, uint64_t* out) {
+static NSMutableDictionary<NSString*, NSNumber*>* gRootVars;
+
+// Address tokens: 0x... is absolute; @0x... adds the kernel slide;
+// $name is a value previously stored with `set`.
+static BOOL RootParseU64(NSString* token, uint64_t slide, uint64_t* out) {
     if (token.length == 0) return NO;
     const char* s = token.UTF8String;
-    if (s[0] == '@') { s++; }
+    if (s[0] == '$') {
+        NSNumber* stored = gRootVars[[token substringFromIndex:1].lowercaseString];
+        if (!stored) return NO;
+        *out = stored.unsignedLongLongValue;
+        return YES;
+    }
+    uint64_t extra = 0;
+    if (s[0] == '@') { extra = slide; s++; }
     if (s[0] == 0) return NO;
     char* end = NULL;
     unsigned long long v = strtoull(s, &end, 0);
     if (end == s || *end != 0) return NO;
-    *out = (uint64_t)v + add;
+    *out = (uint64_t)v + extra;
     return YES;
 }
 
@@ -211,6 +224,19 @@ static void RootExecLine(NSString* rawLine, uint64_t slide, void (^emit)(NSStrin
         NSUInteger n = gRootMetalBuffers.count;
         [gRootMetalBuffers removeAllObjects];
         emit([NSString stringWithFormat:@"metal freed %lu buffers", (unsigned long)n]);
+    } else if ([cmd isEqualToString:@"set"] && toks.count >= 3) {
+        uint64_t addr = 0, off = 0;
+        if (!RootParseU64(toks[2], slide, &addr)) { emit(@"usage: set <name> <addr> [off]"); return; }
+        if (toks.count >= 4 && !RootParseU64(toks[3], 0, &off)) { emit(@"bad offset"); return; }
+        uint64_t value = 0;
+        if (krw_kreadbuf(addr + off, &value, sizeof(value)) != KRWStatusOK) {
+            emit([NSString stringWithFormat:@"set %@ unreadable at %#llx", toks[1], addr + off]);
+            return;
+        }
+        if (!gRootVars) gRootVars = [NSMutableDictionary dictionary];
+        NSString* name = toks[1].lowercaseString;
+        gRootVars[name] = @(value);
+        emit([NSString stringWithFormat:@"set %@ = %#llx (from %#llx)", name, value, addr + off]);
     } else if ([cmd isEqualToString:@"sleep"] && toks.count >= 2) {
         uint64_t ms = 0;
         if (!RootParseU64(toks[1], 0, &ms) || ms > 10000) { emit(@"usage: sleep <ms<=10000>"); return; }

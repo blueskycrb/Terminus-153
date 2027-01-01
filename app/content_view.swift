@@ -23,10 +23,10 @@ struct ContentView: View {
 
     static let defaultScript = """
     # KRW script console: edit or paste a script, then RUN SCRIPT.
-    # @addr means addr + kernel slide.
-    note IOUAT globals:
-    q @0xfffffff00ad6a528
-    q @0xfffffff00ad6a530
+    # 0x... absolute, @0x... adds slide, $name = value stored by set.
+    set tbl @0xfffffff00ad6a528
+    note shared mode table:
+    r $tbl 0x100
     """
 
     var body: some View {
