@@ -65,16 +65,14 @@ void DemoRun(BOOL remoteCall, void (^completion)(BOOL)) {
     });
 }
 
-#pragma mark - ROOT (IOUAT object probe via KRW)
+#pragma mark - ROOT (IOUAT instance probe via KRW)
 
-// The four SPTM UAT endpoints (REMOVE_CTX_ID / UNMAP_CONTINUE /
-// PREPARE_FW_UNMAP_CONTINUE / UNMAP_TABLE) are driven by the kernel's
-// IOUnifiedAddressTranslator (IOUAT) class. iouat_bootstrap (kernel text
-// 0xfffffff00a9830f4) keeps its state in kernel globals at
-// 0xfffffff00ad6a510 (mode), +0x518 (state), +0x520 (debug), +0x528,
-// +0x530 (instance pointer). This probe reads those globals with KRW, dumps
-// the instance, then allocates/frees Metal buffers and re-reads to look for
-// unmap activity. It only reads kernel memory; no kernel writes.
+// IOUAT (IOUnifiedAddressTranslator) drives the four SPTM UAT endpoints.
+// Kernel globals read on 27.0.1: 0xfffffff00ad6a510 mode=1, +0x518 state=1,
+// +0x520 debug=0, +0x528 = 0xfffffff0... (kernel heap pointer),
+// +0x530 = 0 (empty). This probe treats +0x528 as the IOUAT instance
+// candidate, dumps its first 0x100 bytes, allocates/frees Metal buffers and
+// re-reads to look for unmap activity. Reads only; no kernel writes.
 
 static uint64_t RootReadK64(uint64_t address) {
     uint64_t value = 0;
@@ -83,17 +81,20 @@ static uint64_t RootReadK64(uint64_t address) {
 }
 
 static void RootEmitHex(void (^emit)(NSString*), NSString* tag, uint64_t address, size_t length) {
-    uint8_t bytes[0x80];
-    if (length > sizeof(bytes)) length = sizeof(bytes);
-    if (krw_kreadbuf(address, bytes, length) != KRWStatusOK) {
-        emit([NSString stringWithFormat:@"%@ unreadable %#llx", tag, address]);
-        return;
+    uint8_t bytes[0x40];
+    for (size_t off = 0; off < length; off += sizeof(bytes)) {
+        size_t chunk = length - off;
+        if (chunk > sizeof(bytes)) chunk = sizeof(bytes);
+        if (krw_kreadbuf(address + off, bytes, chunk) != KRWStatusOK) {
+            emit([NSString stringWithFormat:@"%@+%#zx unreadable at %#llx", tag, off, address + off]);
+            return;
+        }
+        NSMutableString* line = [NSMutableString stringWithFormat:@"%@+%#zx:", tag, off];
+        for (size_t i = 0; i < chunk; ++i) {
+            [line appendFormat:@"%@%02x", (i % 8 == 0) ? @" " : @"", bytes[i]];
+        }
+        emit(line);
     }
-    NSMutableString* line = [NSMutableString stringWithFormat:@"%@ %#llx:", tag, address];
-    for (size_t i = 0; i < length; ++i) {
-        [line appendFormat:@"%@%02x", (i % 8 == 0) ? @" " : @"", bytes[i]];
-    }
-    emit(line);
 }
 
 void RootRun(void (^log)(NSString*), void (^completion)(BOOL)) {
@@ -103,7 +104,7 @@ void RootRun(void (^log)(NSString*), void (^completion)(BOOL)) {
         if (log) log(line);
     } copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      emit(@"start: IOUAT object probe");
+      emit(@"start: IOUAT instance probe");
       int status = krw_init(^(NSString* line) { emit(line); });
       if (status != KRWStatusOK) {
           emit([NSString stringWithFormat:@"krw_init failed (%d): %@", status, krw_last_error()]);
@@ -118,13 +119,15 @@ void RootRun(void (^log)(NSString*), void (^completion)(BOOL)) {
       uint64_t state = RootReadK64(base + 0x518);
       uint64_t debug = RootReadK64(base + 0x520);
       uint64_t s528 = RootReadK64(base + 0x528);
-      uint64_t instance = RootReadK64(base + 0x530);
-      emit([NSString stringWithFormat:@"iouat globals base=%#llx mode=%#llx state=%#llx debug=%#llx s528=%#llx inst=%#llx",
-            base, mode, state, debug, s528, instance]);
-      if (instance && RCDemoKernelPointer(instance)) {
-          RootEmitHex(emit, @"inst", instance, 0x80);
+      uint64_t s530 = RootReadK64(base + 0x530);
+      emit([NSString stringWithFormat:@"iouat globals base=%#llx mode=%#llx state=%#llx debug=%#llx s528=%#llx s530=%#llx",
+            base, mode, state, debug, s528, s530]);
+      uint64_t candidate = s530 ? s530 : s528;
+      emit([NSString stringWithFormat:@"candidate=%#llx", candidate]);
+      if (candidate && RCDemoKernelPointer(candidate)) {
+          RootEmitHex(emit, @"cand", candidate, 0x100);
       } else {
-          emit(@"iouat instance pointer is empty");
+          emit(@"candidate is not a kernel pointer");
       }
 
       id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -141,13 +144,12 @@ void RootRun(void (^log)(NSString*), void (^completion)(BOOL)) {
           buffers = nil;
           usleep(800 * 1000);
       }
-      uint64_t mode2 = RootReadK64(base + 0x510);
-      uint64_t state2 = RootReadK64(base + 0x518);
       uint64_t s528b = RootReadK64(base + 0x528);
-      uint64_t instance2 = RootReadK64(base + 0x530);
-      emit([NSString stringWithFormat:@"after metal mode=%#llx state=%#llx s528=%#llx inst=%#llx", mode2, state2, s528b, instance2]);
-      if (instance2 && RCDemoKernelPointer(instance2)) {
-          RootEmitHex(emit, @"inst2", instance2, 0x80);
+      uint64_t s530b = RootReadK64(base + 0x530);
+      emit([NSString stringWithFormat:@"after metal s528=%#llx s530=%#llx", s528b, s530b]);
+      uint64_t candidate2 = s530b ? s530b : s528b;
+      if (candidate2 && RCDemoKernelPointer(candidate2)) {
+          RootEmitHex(emit, @"cand2", candidate2, 0x100);
       }
       krw_deinit();
       finish(YES);
