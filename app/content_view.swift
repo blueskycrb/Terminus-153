@@ -17,16 +17,40 @@ struct ContentView: View {
     @State private var status = "READY"
     @State private var logs: [String] = []
     @State private var copied = false
+    @AppStorage("rootScript") private var script: String = ContentView.defaultScript
+    private let build: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "?"
+    private let version: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
+
+    static let defaultScript = """
+    # KRW script console: edit or paste a script, then RUN SCRIPT.
+    # @addr means addr + kernel slide.
+    note IOUAT globals:
+    q @0xfffffff00ad6a528
+    q @0xfffffff00ad6a530
+    """
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            VStack(spacing: 20) {
-                Text("Terminus").font(.system(size: 28, weight: .bold, design: .monospaced))
-                Text("Kernel read/write + RemoteCall").font(.system(size: 13, design: .monospaced))
-                Text(status).font(.system(size: 13, design: .monospaced))
-                runButton("KRW POC") { run(mode: .krw) }
-                runButton("REMOTECALL") { run(mode: .remoteCall) }
-                runButton("ROOT") { run(mode: .root) }
+            VStack(spacing: 10) {
+                Text("Terminus \(version) · build \(build)")
+                    .font(.system(size: 20, weight: .bold, design: .monospaced))
+                Text("KRW script console").font(.system(size: 12, design: .monospaced))
+                Text(status).font(.system(size: 12, design: .monospaced))
+                HStack(spacing: 10) {
+                    runButton("KRW POC") { run(mode: .krw) }
+                    runButton("REMOTECALL") { run(mode: .remoteCall) }
+                }
+                TextEditor(text: $script)
+                    .font(.system(size: 11, design: .monospaced))
+                    .autocorrectionDisabled(true)
+                    .textInputAutocapitalization(.never)
+                    .scrollContentBackground(.hidden)
+                    .frame(height: 104)
+                    .padding(4)
+                    .background(Color.white.opacity(0.08))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.25)))
+                runButton("RUN SCRIPT") { run(mode: .root) }
                 Button(copied ? "COPIED" : "COPY LOGS") {
                     UIPasteboard.general.string = logs.joined(separator: "\n")
                     copied = true
@@ -47,10 +71,10 @@ struct ContentView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 260)
+                .frame(maxHeight: .infinity)
             }
             .foregroundStyle(Color.white)
-            .padding(24)
+            .padding(20)
         }
         .preferredColorScheme(.dark)
         .onAppear {
@@ -62,9 +86,9 @@ struct ContentView: View {
     private func automatic(_ argument: String) -> Bool { CommandLine.arguments.contains(argument) }
     private func runButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-            .font(.system(size: 14, weight: .semibold, design: .monospaced))
+            .font(.system(size: 13, weight: .semibold, design: .monospaced))
             .foregroundStyle(Color.black)
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .frame(maxWidth: .infinity, minHeight: 40)
             .background(Color.white)
             .disabled(running)
             .opacity(running ? 0.55 : 1)
@@ -75,7 +99,7 @@ struct ContentView: View {
         switch mode {
         case .krw: status = "STARTING KRW"
         case .remoteCall: status = "RUNNING REMOTECALL"
-        case .root: status = "RUNNING ROOT"
+        case .root: status = "RUNNING SCRIPT"
         }
         UIApplication.shared.isIdleTimerDisabled = true
         let finish: (Bool) -> Void = { success in
@@ -85,7 +109,7 @@ struct ContentView: View {
                 switch mode {
                 case .krw: status = success ? "KRW PASS" : "FAILED"
                 case .remoteCall: status = success ? "REMOTECALL COMPLETE" : "FAILED"
-                case .root: status = success ? "ROOT OK" : "FAILED"
+                case .root: status = success ? "SCRIPT OK" : "FAILED"
                 }
                 let automaticRun = automatic("--auto-run") || automatic("--krw-only") || automatic("--root")
                 if !success { if automaticRun { exit(1) }; return }
@@ -99,7 +123,8 @@ struct ContentView: View {
             }
         }
         if mode == .root {
-            RootRun({ line in
+            let text: String? = script.isEmpty ? nil : script
+            RootRunScript(text, { line in
                 DispatchQueue.main.async { appendLog(line) }
             }, finish)
         } else {
@@ -108,6 +133,6 @@ struct ContentView: View {
     }
     private func appendLog(_ line: String) {
         logs.append(line)
-        if logs.count > 200 { logs.removeFirst(logs.count - 200) }
+        if logs.count > 600 { logs.removeFirst(logs.count - 600) }
     }
 }

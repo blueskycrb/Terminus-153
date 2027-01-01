@@ -65,14 +65,27 @@ void DemoRun(BOOL remoteCall, void (^completion)(BOOL)) {
     });
 }
 
-#pragma mark - ROOT (IOUAT instance probe via KRW)
+#pragma mark - ROOT (KRW script console)
 
-// IOUAT (IOUnifiedAddressTranslator) drives the four SPTM UAT endpoints.
-// Kernel globals read on 27.0.1: 0xfffffff00ad6a510 mode=1, +0x518 state=1,
-// +0x520 debug=0, +0x528 = 0xfffffff0... (kernel heap pointer),
-// +0x530 = 0 (empty). This probe treats +0x528 as the IOUAT instance
-// candidate, dumps its first 0x100 bytes, allocates/frees Metal buffers and
-// re-reads to look for unmap activity. Reads only; no kernel writes.
+// One binary, many experiments: the ROOT button executes the script typed in
+// the editor (see content_view.swift). Every line is one command; `@addr`
+// means addr + kernel slide.
+//
+//   note <text>            echo text
+//   slide                  print slide and kernel base
+//   q <addr>               read one 64-bit word
+//   r <addr> <len>         hex dump (len <= 0x800)
+//   s <addr> <len>         ascii dump (len <= 0x80)
+//   hop <addr> <n>         for n qwords: if value looks like 0xfffffff...,
+//                          print it and hex dump 0x40 bytes there
+//   ma <count> <size>      Metal: allocate and keep count buffers of size bytes
+//   mf                     Metal: release every kept buffer
+//   sleep <ms>             wait (ms <= 10000)
+//
+// Reads only. No kernel writes.
+
+static NSMutableArray* gRootMetalBuffers;
+static id<MTLDevice> gRootMetalDevice;
 
 static uint64_t RootReadK64(uint64_t address) {
     uint64_t value = 0;
@@ -97,6 +110,21 @@ static void RootEmitHex(void (^emit)(NSString*), NSString* tag, uint64_t address
     }
 }
 
+static void RootEmitAscii(void (^emit)(NSString*), NSString* tag, uint64_t address, size_t length) {
+    uint8_t bytes[0x80];
+    if (length > sizeof(bytes)) length = sizeof(bytes);
+    if (krw_kreadbuf(address, bytes, length) != KRWStatusOK) {
+        emit([NSString stringWithFormat:@"%@ unreadable at %#llx", tag, address]);
+        return;
+    }
+    NSMutableString* line = [NSMutableString stringWithFormat:@"%@ %#llx: ", tag, address];
+    for (size_t i = 0; i < length; ++i) {
+        uint8_t c = bytes[i];
+        [line appendFormat:@"%c", (c >= 0x20 && c < 0x7f) ? (char)c : '.'];
+    }
+    emit(line);
+}
+
 static void RootPeekPointers(void (^emit)(NSString*), NSString* tag, uint64_t address, size_t qwords) {
     for (size_t i = 0; i < qwords; ++i) {
         uint64_t value = RootReadK64(address + i * 8);
@@ -106,14 +134,103 @@ static void RootPeekPointers(void (^emit)(NSString*), NSString* tag, uint64_t ad
     }
 }
 
-void RootRun(void (^log)(NSString*), void (^completion)(BOOL)) {
+static BOOL RootParseU64(NSString* token, uint64_t add, uint64_t* out) {
+    if (token.length == 0) return NO;
+    const char* s = token.UTF8String;
+    if (s[0] == '@') { s++; }
+    if (s[0] == 0) return NO;
+    char* end = NULL;
+    unsigned long long v = strtoull(s, &end, 0);
+    if (end == s || *end != 0) return NO;
+    *out = (uint64_t)v + add;
+    return YES;
+}
+
+static void RootExecLine(NSString* rawLine, uint64_t slide, void (^emit)(NSString*)) {
+    NSString* line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (line.length == 0 || [line hasPrefix:@"#"] || [line hasPrefix:@"//"]) return;
+    if ([line hasPrefix:@"note "]) {
+        emit([line substringFromIndex:5]);
+        return;
+    }
+    NSArray<NSString*>* parts = [line componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    NSMutableArray<NSString*>* toks = [NSMutableArray array];
+    for (NSString* p in parts) if (p.length) [toks addObject:p];
+    if (toks.count == 0) return;
+    NSString* cmd = toks[0].lowercaseString;
+
+    if ([cmd isEqualToString:@"slide"]) {
+        KRWInfo info = krw_info();
+        emit([NSString stringWithFormat:@"slide=%#llx kernelBase=%#llx", info.kernelSlide, info.kernelBase]);
+    } else if ([cmd isEqualToString:@"q"] && toks.count >= 2) {
+        uint64_t addr = 0;
+        if (!RootParseU64(toks[1], slide, &addr)) { emit([NSString stringWithFormat:@"bad address: %@", toks[1]]); return; }
+        uint64_t value = 0;
+        if (krw_kreadbuf(addr, &value, sizeof(value)) != KRWStatusOK) {
+            emit([NSString stringWithFormat:@"q %#llx unreadable", addr]);
+            return;
+        }
+        emit([NSString stringWithFormat:@"q %#llx = %#llx", addr, value]);
+    } else if ([cmd isEqualToString:@"r"] && toks.count >= 3) {
+        uint64_t addr = 0, len = 0;
+        if (!RootParseU64(toks[1], slide, &addr) || !RootParseU64(toks[2], 0, &len) || len == 0 || len > 0x800) {
+            emit(@"usage: r <addr> <len<=0x800>");
+            return;
+        }
+        emit([NSString stringWithFormat:@"r %#llx len=%#llx", addr, len]);
+        RootEmitHex(emit, @"r", addr, (size_t)len);
+    } else if ([cmd isEqualToString:@"s"] && toks.count >= 3) {
+        uint64_t addr = 0, len = 0;
+        if (!RootParseU64(toks[1], slide, &addr) || !RootParseU64(toks[2], 0, &len) || len == 0 || len > 0x80) {
+            emit(@"usage: s <addr> <len<=0x80>");
+            return;
+        }
+        RootEmitAscii(emit, @"s", addr, (size_t)len);
+    } else if ([cmd isEqualToString:@"hop"] && toks.count >= 3) {
+        uint64_t addr = 0, n = 0;
+        if (!RootParseU64(toks[1], slide, &addr) || !RootParseU64(toks[2], 0, &n) || n == 0 || n > 64) {
+            emit(@"usage: hop <addr> <n<=64>");
+            return;
+        }
+        RootPeekPointers(emit, @"hop", addr, (size_t)n);
+    } else if ([cmd isEqualToString:@"ma"] && toks.count >= 3) {
+        uint64_t count = 0, size = 0;
+        if (!RootParseU64(toks[1], 0, &count) || !RootParseU64(toks[2], 0, &size) || count == 0 || count > 256 || size == 0 || size > (16ULL << 20)) {
+            emit(@"usage: ma <count<=256> <size<=16MB>");
+            return;
+        }
+        if (!gRootMetalDevice) gRootMetalDevice = MTLCreateSystemDefaultDevice();
+        if (!gRootMetalDevice) { emit(@"no metal device"); return; }
+        if (!gRootMetalBuffers) gRootMetalBuffers = [NSMutableArray array];
+        for (uint64_t i = 0; i < count; ++i) {
+            id<MTLBuffer> buffer = [gRootMetalDevice newBufferWithLength:(NSUInteger)size options:MTLResourceStorageModeShared];
+            if (buffer) [gRootMetalBuffers addObject:buffer];
+        }
+        emit([NSString stringWithFormat:@"metal alloc %llu x %llu bytes, live=%lu", count, size, (unsigned long)gRootMetalBuffers.count]);
+    } else if ([cmd isEqualToString:@"mf"]) {
+        NSUInteger n = gRootMetalBuffers.count;
+        [gRootMetalBuffers removeAllObjects];
+        emit([NSString stringWithFormat:@"metal freed %lu buffers", (unsigned long)n]);
+    } else if ([cmd isEqualToString:@"sleep"] && toks.count >= 2) {
+        uint64_t ms = 0;
+        if (!RootParseU64(toks[1], 0, &ms) || ms > 10000) { emit(@"usage: sleep <ms<=10000>"); return; }
+        usleep((useconds_t)(ms * 1000));
+    } else {
+        emit([NSString stringWithFormat:@"unknown: %@", line]);
+    }
+}
+
+void RootRunScript(NSString* script, void (^log)(NSString*), void (^completion)(BOOL)) {
     void (^finish)(BOOL) = [completion copy];
     void (^emit)(NSString*) = [^(NSString* line) {
         NSLog(@"[Root] %{public}@", line);
         if (log) log(line);
     } copy];
+    NSString* text = [script copy];
+    if (text.length == 0) text = @"q @0xfffffff00ad6a528\nq @0xfffffff00ad6a530\n";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      emit(@"start: IOUAT instance probe v2 (raw dump, no pointer gate)");
+      NSString* build = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
+      emit([NSString stringWithFormat:@"start: KRW console build %@", build]);
       int status = krw_init(^(NSString* line) { emit(line); });
       if (status != KRWStatusOK) {
           emit([NSString stringWithFormat:@"krw_init failed (%d): %@", status, krw_last_error()]);
@@ -123,49 +240,19 @@ void RootRun(void (^log)(NSString*), void (^completion)(BOOL)) {
       }
       KRWInfo info = krw_info();
       uint64_t slide = info.kernelSlide;
-      uint64_t base = 0xfffffff00ad6a000ULL + slide;
-      uint64_t mode = RootReadK64(base + 0x510);
-      uint64_t state = RootReadK64(base + 0x518);
-      uint64_t debug = RootReadK64(base + 0x520);
-      uint64_t s528 = RootReadK64(base + 0x528);
-      uint64_t s530 = RootReadK64(base + 0x530);
-      emit([NSString stringWithFormat:@"iouat globals base=%#llx mode=%#llx state=%#llx debug=%#llx s528=%#llx s530=%#llx",
-            base, mode, state, debug, s528, s530]);
-      uint64_t candidate = s530 ? s530 : s528;
-      emit([NSString stringWithFormat:@"candidate=%#llx", candidate]);
-      // No pointer-validity gate: gLayoutReady is only initialised by the target
-      // resolver, so RCDemoKernelPointer() rejects everything here. Just try the
-      // read; krw_kreadbuf reports failure as an "unreadable" line.
-      if (candidate) {
-          RootEmitHex(emit, @"cand", candidate, 0x100);
-          RootPeekPointers(emit, @"hop", candidate, 16);
+      emit([NSString stringWithFormat:@"slide=%#llx kernelBase=%#llx", slide, info.kernelBase]);
+      NSArray<NSString*>* lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+      emit([NSString stringWithFormat:@"script lines=%lu", (unsigned long)lines.count]);
+      for (NSString* line in lines) RootExecLine(line, slide, emit);
+      if (gRootMetalBuffers.count) {
+          [gRootMetalBuffers removeAllObjects];
+          emit(@"metal buffers auto-freed at end");
       }
-      RootEmitHex(emit, @"glob", base + 0x4e0, 0x90);
-
-      id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-      emit([NSString stringWithFormat:@"metal device=%@", device ? device.name : @"(nil)"]);
-      if (device) {
-          const NSUInteger count = 64, length = 1 << 16;
-          NSMutableArray* buffers = [NSMutableArray arrayWithCapacity:count];
-          for (NSUInteger i = 0; i < count; ++i) {
-              id<MTLBuffer> buffer = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
-              if (buffer) [buffers addObject:buffer];
-          }
-          emit([NSString stringWithFormat:@"allocated %lu buffers (%lu bytes each)", (unsigned long)buffers.count, (unsigned long)length]);
-          [buffers removeAllObjects];
-          buffers = nil;
-          usleep(800 * 1000);
-      }
-      uint64_t s528b = RootReadK64(base + 0x528);
-      uint64_t s530b = RootReadK64(base + 0x530);
-      emit([NSString stringWithFormat:@"after metal s528=%#llx s530=%#llx", s528b, s530b]);
-      uint64_t candidate2 = s530b ? s530b : s528b;
-      if (candidate2) {
-          RootEmitHex(emit, @"cand2", candidate2, 0x100);
-          RootPeekPointers(emit, @"hop2", candidate2, 16);
-      }
-      RootEmitHex(emit, @"glob2", base + 0x4e0, 0x90);
       krw_deinit();
       finish(YES);
     });
+}
+
+void RootRun(void (^log)(NSString*), void (^completion)(BOOL)) {
+    RootRunScript(nil, log, completion);
 }
