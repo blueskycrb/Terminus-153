@@ -274,6 +274,17 @@ void RootRun(void (^log)(NSString*), void (^completion)(BOOL)) {
           return;
       }
 
+      // 27.0.1 PANIC investigation (2027-01-01 18:08:44): redirecting the
+      // calling thread's t_ro to a forged copy in writable scratch reset the
+      // device (nested panic, watchdog reset) as soon as the thread returned
+      // to user mode and issued a syscall. The RO-zone thread_ro pointer is a
+      // kernel invariant. This build stays read-only: resolve and report the
+      // addresses above, then stop without modifying any kernel state.
+      emit(@"read-only probe: thread_ro redirect disabled (redirect panicked 27.0.1)");
+      krw_deinit();
+      finish(NO);
+      return;
+
       // Find the t_ro pointer slot inside struct thread and prove it matches threadRO.
       uint64_t t_roSlotAddr = 0;
       uint32_t t_roOff = layout ? layout->thread_t_tro : 0;
