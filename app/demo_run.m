@@ -194,6 +194,15 @@ static void RootListServices(void (^emit)(NSString*)) {
     IOObjectRelease(iterator);
 }
 
+// A pointer is only safe to read through the socket carrier when it lies in
+// the kernel image (0xfffffff0...) or in the zone allocator map
+// (0xffffffdc...-0xffffffe4...). The loose 39-bit canonical check also
+// accepts 0xffffffc0..0xffffffdb, and recv() on such an address panics in
+// copy_validate_kernel_addr.
+static BOOL RootSafeKernelAddress(uint64_t value) {
+    return value >= 0xfffffff000000000ULL || (value >= 0xffffffdc00000000ULL && value < 0xffffffe400000000ULL);
+}
+
 // Walks the current task's IPC entry table and prints every live port with
 // its kernel object and first qword (vtable). Finds ports that Metal opened
 // earlier without calling IOServiceOpen again.
@@ -203,17 +212,19 @@ static void RootIpcPorts(uint64_t maxIndex, void (^emit)(NSString*)) {
     uint64_t table = 0;
     if (!RCDemoResolveIPCTable(layout->self_task, &table)) { emit(@"ports: ipc table unresolved"); return; }
     emit([NSString stringWithFormat:@"ports table=%#llx max=%#llx", table, maxIndex]);
-    uint64_t shown = 0;
+    uint64_t shown = 0, skipped = 0;
     for (uint64_t i = 0; i < maxIndex; ++i) {
         uint64_t port = 0, object = 0;
         if (!RCDemoReadPointer(table + i * RCIPCEntrySize, &port)) continue;
+        if (!RootSafeKernelAddress(port)) { ++skipped; continue; }
         if (!RCDemoReadPointer(port + RCIPCPortKobjectOffset, &object)) continue;
+        if (!RootSafeKernelAddress(object)) { ++skipped; continue; }
         uint64_t vt = 0;
         if (krw_kreadbuf(object, &vt, sizeof(vt)) != KRWStatusOK) continue;
         emit([NSString stringWithFormat:@"ipc[%#llx] port=%#llx kobj=%#llx vt=%#llx", i, port, object, vt]);
         if (++shown >= 200) { emit(@"ports: output capped at 200"); break; }
     }
-    emit([NSString stringWithFormat:@"ports: %llu live", shown]);
+    emit([NSString stringWithFormat:@"ports: %llu live, %llu skipped", shown, skipped]);
 }
 
 // Address tokens: 0x... is absolute; @0x... adds the kernel slide;
