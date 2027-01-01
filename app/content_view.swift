@@ -26,12 +26,15 @@ struct ContentView: View {
     # 0x... absolute, @0x... adds slide, $name = value stored by set.
     note === layout ===
     layout
-    note === metal alloc: MTLDevice / AGX user client ===
+    note === metal device / buffer / queue ===
     ma 1 65536
+    mq
     note === agx vtable ports ===
     agxports 0x800
-    note === pointer-vtable ports ===
-    vtports 0x800
+    note === gpu services ===
+    iosvc
+    note === try open gpu services ===
+    agx
     """
 
     var body: some View {

@@ -80,11 +80,15 @@ void DemoRun(BOOL remoteCall, void (^completion)(BOOL)) {
 //   s <addr> <len>         ascii dump (len <= 0x80)
 //   hop <addr> <n>         for n qwords: if value looks like 0xfffffff...,
 //                          print it and hex dump 0x40 bytes there
-//   ma <count> <size>      Metal: allocate and keep count buffers of size bytes
+//   ma <count> <size>      Metal: print device name, allocate and keep count
+//                          buffers of size bytes
+//   mq                     Metal: create and keep a command queue (forces the
+//                          GPU user client to open if allocation did not)
 //   mf                     Metal: release every kept buffer
-//   agx [service]          open the GPU IOKit user client, resolve its kernel
-//                          object via the task IPC table, dump 0x400 -> $agxobj
-//   iosvc                  list IORegistry service names (first 160)
+//   agx [service]          try IOServiceOpen type 0..4 on GPU services; on
+//                          success resolve the kernel object via the task IPC
+//                          table, dump 0x400 -> $agxobj
+//   iosvc                  list IORegistry service names matching gpu/agx/accel
 //   layout                 print the resolved layout (self task, va bits)
 //   ports <max<=0x4000>    walk the task IPC table, print live ports + kobjects
 //   agxports <max<=0x4000> only ports whose kobject vtable lies in the AGXG15P
@@ -98,6 +102,7 @@ void DemoRun(BOOL remoteCall, void (^completion)(BOOL)) {
 
 static NSMutableArray* gRootMetalBuffers;
 static id<MTLDevice> gRootMetalDevice;
+static id<MTLCommandQueue> gRootMetalQueue;
 
 static uint64_t RootReadK64(uint64_t address) {
     uint64_t value = 0;
@@ -154,17 +159,22 @@ static io_connect_t gRootAgxConnection;
 // hex dumps the first 0x400 bytes; the address is stored in $agxobj.
 static void RootAgxProbe(NSArray<NSString*>* toks, void (^emit)(NSString*)) {
     if (!gRootAgxConnection) {
-        NSArray<NSString*>* names = toks.count >= 2 ? @[toks[1]] : @[@"AGXAcceleratorG15P_B0", @"IOAcceleratorES", @"AGXAccelerator"];
+        NSArray<NSString*>* names = toks.count >= 2 ? @[toks[1]] : @[@"AGXAcceleratorG15P_B0", @"IOAcceleratorES", @"AGXAccelerator", @"IOGPUDevice", @"IOGPUDeviceUserClient"];
         for (NSString* name in names) {
             io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching(name.UTF8String));
             if (!service) { emit([NSString stringWithFormat:@"agx match %@: none", name]); continue; }
-            io_connect_t conn = 0;
-            kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0, &conn);
+            for (uint32_t type = 0; type <= 4; ++type) {
+                io_connect_t conn = 0;
+                kern_return_t kr = IOServiceOpen(service, mach_task_self(), type, &conn);
+                if (kr == KERN_SUCCESS) {
+                    gRootAgxConnection = conn;
+                    emit([NSString stringWithFormat:@"agx open %@ type=%u conn=%#x", name, type, (unsigned)conn]);
+                    break;
+                }
+                emit([NSString stringWithFormat:@"agx open %@ type=%u: kr=%#x", name, type, kr]);
+            }
             IOObjectRelease(service);
-            if (kr != KERN_SUCCESS) { emit([NSString stringWithFormat:@"agx open %@: kr=%#x", name, kr]); continue; }
-            gRootAgxConnection = conn;
-            emit([NSString stringWithFormat:@"agx open %@ conn=%#x", name, (unsigned)conn]);
-            break;
+            if (gRootAgxConnection) break;
         }
     }
     if (!gRootAgxConnection) { emit(@"agx: no connection"); return; }
@@ -186,16 +196,21 @@ static void RootListServices(void (^emit)(NSString*)) {
     kern_return_t kr = IOServiceGetMatchingServices(0, IOServiceMatching("IOService"), &iterator);
     if (kr != KERN_SUCCESS) { emit([NSString stringWithFormat:@"iosvc: kr=%#x", kr]); return; }
     io_service_t service = 0;
-    int count = 0;
+    int total = 0, shown = 0;
     while ((service = IOIteratorNext(iterator)) != 0) {
         io_name_t name = {0};
         if (IORegistryEntryGetName(service, name) == KERN_SUCCESS && name[0]) {
-            emit([NSString stringWithFormat:@"svc %s", name]);
+            ++total;
+            NSString* s = [NSString stringWithUTF8String:name];
+            NSString* low = s.lowercaseString;
+            if ([low containsString:@"gpu"] || [low containsString:@"agx"] || [low containsString:@"accel"]) {
+                if (shown < 60) { emit([NSString stringWithFormat:@"svc %s", name]); ++shown; }
+            }
         }
         IOObjectRelease(service);
-        if (++count >= 160) break;
     }
     IOObjectRelease(iterator);
+    emit([NSString stringWithFormat:@"iosvc: total=%d shown=%d", total, shown]);
 }
 
 // A pointer is only safe to read through the socket carrier when it lies in
@@ -371,12 +386,18 @@ static void RootExecLine(NSString* rawLine, uint64_t slide, void (^emit)(NSStrin
         }
         if (!gRootMetalDevice) gRootMetalDevice = MTLCreateSystemDefaultDevice();
         if (!gRootMetalDevice) { emit(@"no metal device"); return; }
+        emit([NSString stringWithFormat:@"metal device: %@ regid=%llu", gRootMetalDevice.name, (unsigned long long)gRootMetalDevice.registryID]);
         if (!gRootMetalBuffers) gRootMetalBuffers = [NSMutableArray array];
         for (uint64_t i = 0; i < count; ++i) {
             id<MTLBuffer> buffer = [gRootMetalDevice newBufferWithLength:(NSUInteger)size options:MTLResourceStorageModeShared];
             if (buffer) [gRootMetalBuffers addObject:buffer];
         }
         emit([NSString stringWithFormat:@"metal alloc %llu x %llu bytes, live=%lu", count, size, (unsigned long)gRootMetalBuffers.count]);
+    } else if ([cmd isEqualToString:@"mq"]) {
+        if (!gRootMetalDevice) gRootMetalDevice = MTLCreateSystemDefaultDevice();
+        if (!gRootMetalDevice) { emit(@"no metal device"); return; }
+        if (!gRootMetalQueue) gRootMetalQueue = [gRootMetalDevice newCommandQueue];
+        emit(gRootMetalQueue ? @"metal queue created" : @"metal queue nil");
     } else if ([cmd isEqualToString:@"mf"]) {
         NSUInteger n = gRootMetalBuffers.count;
         [gRootMetalBuffers removeAllObjects];
