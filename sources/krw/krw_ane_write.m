@@ -68,7 +68,10 @@ static BOOL completed_load_with_shape(KRWModelLoadResult* result, uint32_t input
 }
 
 - (void)waitForAneStoreVisibility {
-    if (_target.zeroMapLayout.pairCount == 2) usleep(1200 * 1000);
+    // Every transient plan (including the one-map H15/s6 carrier) exposes its
+    // store to later loads and to kernel reads only after the measured window.
+    // Two-map redirect plans additionally need it between back-to-back loads.
+    if (_target.transientZeroWrite || _target.zeroMapLayout.pairCount == 2) usleep(1300 * 1000);
 }
 
 - (BOOL)prepareZeroRedirectScratch {

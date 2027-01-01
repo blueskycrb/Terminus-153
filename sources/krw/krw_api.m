@@ -166,6 +166,22 @@ int krw_kwrite64_ane(uint64_t kaddr, uint64_t value) {
     }
 }
 
+int krw_kmax64_ane(uint64_t kaddr, uint64_t value) {
+    @synchronized(KRWContext.class) {
+        uint64_t probe = 0;
+        int status = validate_buffer(kaddr, &probe, sizeof(probe), @"ane_max64");
+        if (status != KRWStatusOK) return status;
+        if (kaddr & 7) return set_error(KRWStatusInvalidArgument, @"ane_max64 address is not aligned");
+        if (!g_ctx.primitiveActive) return set_error(KRWStatusNotReady, @"KRW is not initialized");
+        if (![g_ctx write64MaxAtAddress:kaddr value:value loadResult:NULL]) {
+            return set_error(KRWStatusPrimitiveFailed, [NSString stringWithFormat:@"ane_max64 %@ failed: %@", krw_hex(kaddr), g_ctx.errorMessage]);
+        }
+        [g_ctx waitForAneStoreVisibility];
+        g_last_error = @"";
+        return KRWStatusOK;
+    }
+}
+
 KRWInfo krw_info(void) {
     @synchronized(KRWContext.class) {
         KRWInfo info = {0};

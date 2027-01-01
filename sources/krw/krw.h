@@ -51,6 +51,10 @@ FOUNDATION_EXPORT int krw_kzero64_ane(uint64_t kaddr);
 /// (zero64 followed by the max write template). No readback is performed here.
 FOUNDATION_EXPORT int krw_kwrite64_ane(uint64_t kaddr, uint64_t value);
 
+/// Runs only the ANE max write template (the unsigned-max store) on one
+/// aligned 64-bit word. Used to isolate the max store from the zero store.
+FOUNDATION_EXPORT int krw_kmax64_ane(uint64_t kaddr, uint64_t value);
+
 FOUNDATION_EXPORT KRWInfo krw_info(void);
 FOUNDATION_EXPORT NSString* krw_last_error(void);
 
