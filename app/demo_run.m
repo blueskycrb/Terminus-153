@@ -15,6 +15,7 @@
 #import <dispatch/dispatch.h>
 #include <sys/sysctl.h>
 #import <Metal/Metal.h>
+#import <IOKit/IOKitLib.h>
 
 static void DemoLog(NSString* line) {
     NSLog(@"[Demo] %{public}@", line);
@@ -81,6 +82,9 @@ void DemoRun(BOOL remoteCall, void (^completion)(BOOL)) {
 //                          print it and hex dump 0x40 bytes there
 //   ma <count> <size>      Metal: allocate and keep count buffers of size bytes
 //   mf                     Metal: release every kept buffer
+//   agx [service]          open the GPU IOKit user client, resolve its kernel
+//                          object via the task IPC table, dump 0x400 -> $agxobj
+//   iosvc                  list IORegistry service names (first 160)
 //   sleep <ms>             wait (ms <= 10000)
 //
 // Address tokens: 0x... absolute, @0x... adds the kernel slide, $name is a
@@ -137,6 +141,56 @@ static void RootPeekPointers(void (^emit)(NSString*), NSString* tag, uint64_t ad
 }
 
 static NSMutableDictionary<NSString*, NSNumber*>* gRootVars;
+static io_connect_t gRootAgxConnection;
+
+// Opens an IOKit user client for the GPU accelerator and resolves its kernel
+// object through the current task's IPC table. Prints the object address and
+// hex dumps the first 0x400 bytes; the address is stored in $agxobj.
+static void RootAgxProbe(NSArray<NSString*>* toks, void (^emit)(NSString*)) {
+    if (!gRootAgxConnection) {
+        NSArray<NSString*>* names = toks.count >= 2 ? @[toks[1]] : @[@"AGXAcceleratorG15P_B0", @"IOAcceleratorES", @"AGXAccelerator"];
+        for (NSString* name in names) {
+            io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching(name.UTF8String));
+            if (!service) { emit([NSString stringWithFormat:@"agx match %@: none", name]); continue; }
+            io_connect_t conn = 0;
+            kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0, &conn);
+            IOObjectRelease(service);
+            if (kr != KERN_SUCCESS) { emit([NSString stringWithFormat:@"agx open %@: kr=%#x", name, kr]); continue; }
+            gRootAgxConnection = conn;
+            emit([NSString stringWithFormat:@"agx open %@ conn=%#x", name, (unsigned)conn]);
+            break;
+        }
+    }
+    if (!gRootAgxConnection) { emit(@"agx: no connection"); return; }
+    const RCDemoLayout* layout = RCDemoCurrentLayout();
+    if (!layout) { emit(@"agx: layout not ready"); return; }
+    uint64_t object = 0;
+    if (!RCDemoResolvePortKobject(layout->self_task, gRootAgxConnection, &object)) {
+        emit(@"agx: port kobject resolve failed");
+        return;
+    }
+    if (!gRootVars) gRootVars = [NSMutableDictionary dictionary];
+    gRootVars[@"agxobj"] = @(object);
+    emit([NSString stringWithFormat:@"agx object=%#llx (var $agxobj)", object]);
+    RootEmitHex(emit, @"agxobj", object, 0x400);
+}
+
+static void RootListServices(void (^emit)(NSString*)) {
+    io_iterator_t iterator = 0;
+    kern_return_t kr = IOServiceGetMatchingServices(0, IOServiceMatching("IOService"), &iterator);
+    if (kr != KERN_SUCCESS) { emit([NSString stringWithFormat:@"iosvc: kr=%#x", kr]); return; }
+    io_service_t service = 0;
+    int count = 0;
+    while ((service = IOIteratorNext(iterator)) != 0) {
+        io_name_t name = {0};
+        if (IORegistryEntryGetName(service, name) == KERN_SUCCESS && name[0]) {
+            emit([NSString stringWithFormat:@"svc %s", name]);
+        }
+        IOObjectRelease(service);
+        if (++count >= 160) break;
+    }
+    IOObjectRelease(iterator);
+}
 
 // Address tokens: 0x... is absolute; @0x... adds the kernel slide;
 // $name is a value previously stored with `set`.
@@ -237,6 +291,10 @@ static void RootExecLine(NSString* rawLine, uint64_t slide, void (^emit)(NSStrin
         NSString* name = toks[1].lowercaseString;
         gRootVars[name] = @(value);
         emit([NSString stringWithFormat:@"set %@ = %#llx (from %#llx)", name, value, addr + off]);
+    } else if ([cmd isEqualToString:@"agx"]) {
+        RootAgxProbe(toks, emit);
+    } else if ([cmd isEqualToString:@"iosvc"]) {
+        RootListServices(emit);
     } else if ([cmd isEqualToString:@"sleep"] && toks.count >= 2) {
         uint64_t ms = 0;
         if (!RootParseU64(toks[1], 0, &ms) || ms > 10000) { emit(@"usage: sleep <ms<=10000>"); return; }
@@ -267,12 +325,23 @@ void RootRunScript(NSString* script, void (^log)(NSString*), void (^completion)(
       KRWInfo info = krw_info();
       uint64_t slide = info.kernelSlide;
       emit([NSString stringWithFormat:@"slide=%#llx kernelBase=%#llx", slide, info.kernelBase]);
+      NSString* layoutError = nil;
+      if (RCDemoResolveTarget(&layoutError)) {
+          emit(@"layout ready");
+      } else {
+          emit([NSString stringWithFormat:@"layout resolve failed: %@", layoutError ?: @"unknown"]);
+      }
       NSArray<NSString*>* lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
       emit([NSString stringWithFormat:@"script lines=%lu", (unsigned long)lines.count]);
       for (NSString* line in lines) RootExecLine(line, slide, emit);
       if (gRootMetalBuffers.count) {
           [gRootMetalBuffers removeAllObjects];
           emit(@"metal buffers auto-freed at end");
+      }
+      if (gRootAgxConnection) {
+          IOServiceClose(gRootAgxConnection);
+          gRootAgxConnection = 0;
+          emit(@"agx closed");
       }
       krw_deinit();
       finish(YES);
